@@ -1,0 +1,53 @@
+name: restore-and-build
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/restore-and-build.yml'
+permissions:
+  contents: write
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Restore JS from 55f7641 and apply skipOwnedMultiWord patch
+        run: |
+          set -euo pipefail
+          git checkout 55f7641 -- engine/lifeline_app.js
+          python3 - <<'EOF'
+          from pathlib import Path
+          p = Path("engine/lifeline_app.js")
+          src = p.read_text(encoding="utf-8")
+          old1 = """  // scored matching (shared: full coverage wins; partial must be strictly best)\n  const pick = pickScored(idx, qCW, d => d.cw);"""
+          new1 = """  // scored matching (shared: full coverage wins; partial must be strictly best).\n  // Single-word queries that are already owned by a TOPIC title must not\n  // select multi-word DANGER titles (e.g. \"water\" must not hit Water hemlock).\n  // Exact 1-to-1 dangers (kCW.length === 1) remain eligible.\n  const pick = pickScored(idx, qCW, d => d.cw, { skipOwnedMultiWord: true });"""
+          old2 = """function pickScored(list, qCW, getCW){\n  const full = [], part = [];\n  for (const e of list) {\n    const kCW = getCW(e);\n    if (!kCW.length) continue;\n    const ovRaw = qCW.filter(w => kCW.indexOf(w) >= 0).length;\n    const covT = ovRaw / qCW.length;\n    const covK = kCW.filter(w => qCW.indexOf(w) >= 0).length / kCW.length;\n    const score = Math.max(covT, covK);"""
+          new2 = """function pickScored(list, qCW, getCW, opts){\n  const skipOwnedMultiWord = opts && opts.skipOwnedMultiWord;\n  const full = [], part = [];\n  for (const e of list) {\n    const kCW = getCW(e);\n    if (!kCW.length) continue;\n    const ovRaw = qCW.filter(w => kCW.indexOf(w) >= 0).length;\n    const covT = ovRaw / qCW.length;\n    const covK = kCW.filter(w => qCW.indexOf(w) >= 0).length / kCW.length;\n    const score = Math.max(covT, covK);\n    // DANGER-only: single-word queries owned by a TOPIC title must not select\n    // multi-word DANGER titles (e.g. \"water\" → Water hemlock). Exact 1-to-1\n    // dangers (kCW.length === 1) remain eligible. topicFuzzy does not pass opts.\n    if (skipOwnedMultiWord && qCW.length === 1 && ovRaw === 1 && kCW.length > 1 && topicOwns(qCW[0])) continue;"""
+          assert old1 in src, "Site 1 not found"
+          assert old2 in src, "Site 2 not found"
+          p.write_text(src.replace(old1, new1, 1).replace(old2, new2, 1), encoding="utf-8")
+          print("PATCH_OK")
+          EOF
+      - name: Rebuild and verify SHA-256
+        run: |
+          set -euo pipefail
+          BUILD_STAMP="2026-12-29 19:20 UTC" python3 engine/build.py
+          echo "expected: 6738126a630068a50659cd81887d191e28189d52dc5447f106a25ee547143587"
+          sha256sum tru-lifeline.html
+          ACTUAL=$(sha256sum tru-lifeline.html | awk '{print $1}')
+          test "$ACTUAL" = "6738126a630068a50659cd81887d191e28189d52dc5447f106a25ee547143587"
+          cp tru-lifeline.html index.html
+      - name: Commit, push, and self-delete workflow
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          rm -f .github/workflows/restore-and-build.yml
+          git add engine/lifeline_app.js tru-lifeline.html index.html
+          git add -u .github/workflows/restore-and-build.yml || true
+          git status
+          git commit -m "Restore lifeline_app.js + DANGER-only topicOwns gate and rebuild"
+          git push origin HEAD:main
